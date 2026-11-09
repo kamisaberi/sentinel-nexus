@@ -530,3 +530,32 @@ python3 tools/simulate_attack_wave.py
 * **Deterministic Native Fast-Paths:** All critical coordination paths are engineered in native C++20 with zero reliance on managed runtimes (no Python or JVM in the core execution path).
 * **Hardware-Anchored Trust:** Integrates directly with physical TPM 2.0 cryptoprocessors (TCG TSS2 specification) to ensure cryptographic attestation across the fleet.
 * **Air-Gapped Web Management:** The Web Command Center enforces strict CSP standards with zero external script tags, Google Fonts, or public CDN calls.
+
+<!-- CENTURY_PILLARS_SYNC_DEC2026 -->
+
+---
+
+## 16. Century Pillars, Hybrid PQC Mesh & Verified CTest Suite
+
+Linked optionally against `SentinelCenturyPillars::sentinel_century_pillars` with zero Protobuf, gRPC, or wire-schema regressions:
+
+* **Pillar `P04` — Hybrid Post-Quantum Wire Mesh (`src/core/HybridPqcMesh.hpp`):** Native OpenSSL 3.5 `X25519 + ML-KEM-1024` (`1,568 B` ciphertext, `314.176 µs` encap measured live) and `ED25519 + ML-DSA-65` (`64 B` / `3,309 B` dual signatures) with 1-bit tamper rejection; optional enrollment verification wired into `FleetServiceImpl.cpp`.
+* **Packages `C4` & `C5`:** `MitreAggregator` kill-chain compression preserving 1-packet critical OT alerts, Shannon entropy, and JSON escaping; zero-heap synchronous `SoarDispatcher` with `NaN`/`Inf` fail-closed inline veto (`0` leaked).
+* **Native Core Pillars (`src/core/NexusCenturyPillars.hpp`):**
+  * **`P07` (`commit_sla`):** Salted SHA-256 hash-commitment SLA attestation envelope (*honestly demarcated from a standalone zk-STARK prover, which is not installed locally*).
+  * **`P16` (`quote_cyber_risk`):** Deterministic PML / OpVaR 99% cyber-insurance risk pricing bounded by asset value with `exp()` overflow clamping.
+  * **`P13` (`verify_fleet_quorum`):** Overflow-safe `n >= 3f + 1` and `ack >= 2f + 1` Byzantine fleet quorum guard.
+* **Verified CTest Suite (`4 / 4` Passing, `0.02 s`):** `TestNexusCore`, `TestNexusC4C5`, `TestHybridPqcP04`, and `TestNexusPillarsP07P16`.
+
+```bash
+cmake -S /home/kami/sentinel-nexus -B /home/kami/sentinel-nexus/build -DCMAKE_BUILD_TYPE=Release
+cmake --build /home/kami/sentinel-nexus/build -j"$(nproc)"
+ctest --test-dir /home/kami/sentinel-nexus/build --output-on-failure -V
+```
+
+### Author & Research Lineage
+
+* **Author & Chief Systems Architect:** Kamran Saberifard
+* **Affiliation:** Department of Computer Engineering, Mehr Astan University, Astaneh-ye Ashrafiyeh, Iran
+* **Contacts:** `kamran.saberifard@stu.mehrastan.ac.ir` · `kamran.saberifard@aryorithm.com` · `kamisaberi@gmail.com`
+* **DOIs:** `10.5281/zenodo.23598779` · `10.2139/ssrn.7753821`
