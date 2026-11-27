@@ -3604,12 +3604,43 @@ std::string HttpServer::handle_get_active_sensors()
             if (body.find("\"action\":\"reset\"") != std::string::npos || body.find("\"reset\"") != std::string::npos)
                 action = "reset";
 
-            // Dispatch anomaly trigger to all 4 sensor containers on Docker subnet
-            std::string cmd = "curl -s -X POST 'http://10.240.0.75:8088/anomaly?action=" + action + "' & " +
-                              "curl -s -X POST 'http://10.240.0.76:8088/anomaly?action=" + action + "' & " +
-                              "curl -s -X POST 'http://10.240.0.77:8088/anomaly?action=" + action + "' & " +
-                              "curl -s -X POST 'http://10.240.0.78:8088/anomaly?action=" + action + "' &";
-            std::system(cmd.c_str());
+            // Shell-free async fan-out to the 4 sensor containers on the Docker subnet
+            const std::vector<std::string> urls = {
+                "http://10.240.0.75:8088/anomaly?action=" + action,
+                "http://10.240.0.76:8088/anomaly?action=" + action,
+                "http://10.240.0.77:8088/anomaly?action=" + action,
+                "http://10.240.0.78:8088/anomaly?action=" + action
+            };
+            std::thread([urls]() {
+                for (const auto &url : urls)
+                {
+                    posix_spawn_file_actions_t fa;
+                    if (posix_spawn_file_actions_init(&fa) != 0)
+                        continue;
+                    (void)posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+                    (void)posix_spawn_file_actions_adddup2(&fa, STDOUT_FILENO, STDERR_FILENO);
+
+                    char cmd_name[] = "curl";
+                    char flag_s[] = "-s";
+                    char flag_x[] = "-X";
+                    char method_post[] = "POST";
+                    char sep[] = "--";
+                    char *argv[] = {cmd_name, flag_s, flag_x, method_post, sep, const_cast<char *>(url.c_str()), nullptr};
+
+                    pid_t pid = -1;
+                    const int rc = posix_spawnp(&pid, "curl", &fa, nullptr, argv, environ);
+                    posix_spawn_file_actions_destroy(&fa);
+                    if (rc == 0 && pid > 0)
+                    {
+                        int status = 0;
+                        pid_t w = -1;
+                        do
+                        {
+                            w = ::waitpid(pid, &status, 0);
+                        } while (w < 0 && errno == EINTR);
+                    }
+                }
+            }).detach();
 
             return "{\"status\": \"dispatched\", \"action\": \"" + action + "\"}";
         }
