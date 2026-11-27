@@ -32,6 +32,7 @@
 #include <cmath>
 #include <mutex>
 #include <sys/wait.h>
+#include <spawn.h>
 
 #include <sentinel/fs/PathResolver.hpp>
 
