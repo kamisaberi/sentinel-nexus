@@ -4197,23 +4197,131 @@ std::string HttpServer::handle_get_active_sensors()
         return "{\"status\": \"emergency_rollback_executed\"}";
     }
 
-    std::string HttpServer::serve_static_file(const std::string &req_path, std::string &content_type, int &status_code)
+
+std::string HttpServer::serve_static_file(const std::string &req_path, std::string &content_type, int &status_code)
     {
-        std::string clean_path = (req_path == "/" || req_path.empty()) ? "index.html" : req_path;
+        auto reject = [&](int code, const char *msg) -> std::string
+        {
+            status_code = code;
+            content_type = "text/plain";
+            return msg;
+        };
+
+        // Strip query string and fragment before decoding/validation.
+        std::string raw = req_path;
+        const size_t qpos = raw.find_first_of("?#");
+        if (qpos != std::string::npos)
+        {
+            raw = raw.substr(0, qpos);
+        }
+
+        if (raw.find('\0') != std::string::npos)
+        {
+            NEXUS_LOG_WARN("HTTP 400: Null byte rejected in static path");
+            return reject(400, "400 Bad Request");
+        }
+
+        // Iterative percent-decode (up to 2 passes) to neutralize double encoding (%252e%252e).
+        auto hex_val = [](char c) -> int
+        {
+            if (c >= '0' && c <= '9')
+                return c - '0';
+            if (c >= 'a' && c <= 'f')
+                return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F')
+                return 10 + (c - 'A');
+            return -1;
+        };
+
+        std::string decoded = raw;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            std::string next;
+            next.reserve(decoded.size());
+            bool changed = false;
+            for (size_t i = 0; i < decoded.size(); ++i)
+            {
+                if (decoded[i] == '%')
+                {
+                    if (i + 2 >= decoded.size())
+                    {
+                        NEXUS_LOG_WARN("HTTP 400: Truncated percent-encoding in static path");
+                        return reject(400, "400 Bad Request");
+                    }
+                    const int hi = hex_val(decoded[i + 1]);
+                    const int lo = hex_val(decoded[i + 2]);
+                    if (hi < 0 || lo < 0)
+                    {
+                        NEXUS_LOG_WARN("HTTP 400: Invalid percent-encoding in static path");
+                        return reject(400, "400 Bad Request");
+                    }
+                    const char ch = static_cast<char>((hi << 4) | lo);
+                    if (ch == '\0')
+                    {
+                        NEXUS_LOG_WARN("HTTP 400: Encoded null byte rejected in static path");
+                        return reject(400, "400 Bad Request");
+                    }
+                    next.push_back(ch);
+                    i += 2;
+                    changed = true;
+                }
+                else
+                {
+                    next.push_back(decoded[i]);
+                }
+            }
+            decoded.swap(next);
+            if (!changed)
+            {
+                break;
+            }
+        }
+
+        if (decoded.find('\\') != std::string::npos)
+        {
+            NEXUS_LOG_WARN("HTTP 403: Backslash rejected in static path");
+            return reject(403, "403 Forbidden");
+        }
+
+        std::string clean_path = (decoded == "/" || decoded.empty()) ? "index.html" : decoded;
         if (!clean_path.empty() && clean_path.front() == '/')
         {
             clean_path = clean_path.substr(1);
         }
+        if (clean_path.empty())
+        {
+            clean_path = "index.html";
+        }
+        // Reject leading double-slash (e.g. //etc/passwd) before path::operator/.
+        if (clean_path.front() == '/')
+        {
+            NEXUS_LOG_WARN("HTTP 403: Absolute override rejected in static path");
+            return reject(403, "403 Forbidden");
+        }
 
-        std::vector<std::filesystem::path> search_paths = {
-            std::filesystem::path(web_root_) / clean_path,
-            std::filesystem::path("..") / web_root_ / clean_path};
+        // Reject any explicit parent-directory traversal component.
+        for (const auto &part : std::filesystem::path(clean_path))
+        {
+            if (part == "..")
+            {
+                NEXUS_LOG_WARN("HTTP 403: Traversal segment rejected in static path");
+                return reject(403, "403 Forbidden");
+            }
+        }
+
+        std::vector<std::filesystem::path> root_dirs = {
+            std::filesystem::path(web_root_),
+            std::filesystem::path("..") / web_root_};
 
         try
         {
-            auto exe_dir = std::filesystem::canonical("/proc/self/exe").parent_path();
-            search_paths.push_back(exe_dir / web_root_ / clean_path);
-            search_paths.push_back(exe_dir.parent_path() / web_root_ / clean_path);
+            std::error_code ec;
+            auto exe_dir = std::filesystem::canonical("/proc/self/exe", ec).parent_path();
+            if (!ec)
+            {
+                root_dirs.push_back(exe_dir / web_root_);
+                root_dirs.push_back(exe_dir.parent_path() / web_root_);
+            }
         }
         catch (...)
         {
@@ -4221,11 +4329,41 @@ std::string HttpServer::handle_get_active_sensors()
 
         std::filesystem::path target_file;
         bool found = false;
-        for (const auto &p : search_paths)
+        bool saw_escape = false;
+
+        for (const auto &root_candidate : root_dirs)
         {
-            if (std::filesystem::exists(p) && !std::filesystem::is_directory(p))
+            std::error_code ec;
+            const std::filesystem::path canon_root = std::filesystem::canonical(root_candidate, ec);
+            if (ec || !std::filesystem::is_directory(canon_root, ec) || ec)
             {
-                target_file = p;
+                continue;
+            }
+            const std::string root_str = canon_root.string();
+            if (root_str.empty() || root_str == "/")
+            {
+                continue;
+            }
+
+            const std::filesystem::path canon_target = std::filesystem::canonical(canon_root / clean_path, ec);
+            if (ec)
+            {
+                continue;
+            }
+
+            const std::string tgt_str = canon_target.string();
+            const bool inside_root = (tgt_str.size() > root_str.size() &&
+                                      tgt_str.compare(0, root_str.size(), root_str) == 0 &&
+                                      tgt_str[root_str.size()] == '/');
+            if (!inside_root)
+            {
+                saw_escape = true;
+                continue;
+            }
+
+            if (std::filesystem::is_regular_file(canon_target, ec) && !ec)
+            {
+                target_file = canon_target;
                 found = true;
                 break;
             }
@@ -4233,9 +4371,19 @@ std::string HttpServer::handle_get_active_sensors()
 
         if (!found)
         {
-            NEXUS_LOG_WARN("HTTP 404: Could not find requested file: " + clean_path);
-            status_code = 404;
-            return "404 Not Found: " + clean_path;
+            if (saw_escape)
+            {
+                NEXUS_LOG_WARN("HTTP 403: Canonical path escaped web root");
+                return reject(403, "403 Forbidden");
+            }
+            NEXUS_LOG_WARN("HTTP 404: Could not find requested file");
+            return reject(404, "404 Not Found");
+        }
+
+        std::ifstream file(target_file, std::ios::binary);
+        if (!file.is_open())
+        {
+            return reject(404, "404 Not Found");
         }
 
         std::string ext = target_file.extension().string();
@@ -4250,7 +4398,6 @@ std::string HttpServer::handle_get_active_sensors()
         else
             content_type = "application/octet-stream";
 
-        std::ifstream file(target_file, std::ios::binary);
         std::ostringstream buffer;
         buffer << file.rdbuf();
         status_code = 200;
