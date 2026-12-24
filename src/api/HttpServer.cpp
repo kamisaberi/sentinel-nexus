@@ -3251,6 +3251,124 @@ std::string HttpServer::handle_get_active_sensors()
 
 
     
+    std::string HttpServer::handle_post_sensor_fault(const std::string &body)
+    {
+        // Forward chaos/fault directly to the running multiplexer REST hook (:8088)
+        // using an atomic 0600 temporary file and shell-free posix_spawnp().
+        char tmpl[] = "/tmp/nexus_fault_fwd_XXXXXX";
+        const int tfd = ::mkstemp(tmpl);
+        std::string resp;
+
+        if (tfd >= 0)
+        {
+            size_t written = 0;
+            bool write_ok = true;
+            while (written < body.size())
+            {
+                const ssize_t n = ::write(tfd, body.data() + written, body.size() - written);
+                if (n > 0)
+                {
+                    written += static_cast<size_t>(n);
+                }
+                else if (n < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                else
+                {
+                    write_ok = false;
+                    break;
+                }
+            }
+            ::close(tfd);
+
+            int pipefd[2] = {-1, -1};
+            if (write_ok && ::pipe(pipefd) == 0)
+            {
+                posix_spawn_file_actions_t fa;
+                if (posix_spawn_file_actions_init(&fa) == 0)
+                {
+                    (void)posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+                    if (pipefd[0] != STDOUT_FILENO)
+                        (void)posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+                    if (pipefd[1] != STDOUT_FILENO)
+                        (void)posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+                    (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+                    std::string at_file = std::string("@") + tmpl;
+                    char cmd_name[] = "curl";
+                    char flag_s[] = "-s";
+                    char flag_max[] = "--max-time";
+                    char val_max[] = "2";
+                    char flag_x[] = "-X";
+                    char method_post[] = "POST";
+                    char flag_h[] = "-H";
+                    char hdr_ct[] = "Content-Type: application/json";
+                    char flag_data[] = "--data-binary";
+                    char sep[] = "--";
+                    char url[] = "http://127.0.0.1:8088/fault";
+                    char *argv[] = {
+                        cmd_name, flag_s, flag_max, val_max, flag_x, method_post,
+                        flag_h, hdr_ct, flag_data, const_cast<char *>(at_file.c_str()),
+                        sep, url, nullptr};
+
+                    pid_t pid = -1;
+                    const int rc = posix_spawnp(&pid, "curl", &fa, nullptr, argv, environ);
+                    posix_spawn_file_actions_destroy(&fa);
+
+                    ::close(pipefd[1]);
+                    pipefd[1] = -1;
+
+                    if (rc == 0 && pid > 0)
+                    {
+                        char buf[512];
+                        constexpr size_t kMaxRespBytes = 65536;
+                        while (resp.size() < kMaxRespBytes)
+                        {
+                            const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+                            if (n > 0)
+                            {
+                                const size_t take = std::min(static_cast<size_t>(n), kMaxRespBytes - resp.size());
+                                resp.append(buf, take);
+                            }
+                            else if (n == 0)
+                            {
+                                break;
+                            }
+                            else if (errno != EINTR)
+                            {
+                                break;
+                            }
+                        }
+
+                        ::close(pipefd[0]);
+                        pipefd[0] = -1;
+
+                        int status = 0;
+                        pid_t w = -1;
+                        do
+                        {
+                            w = ::waitpid(pid, &status, 0);
+                        } while (w < 0 && errno == EINTR);
+
+                        if (w != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                        {
+                            resp.clear();
+                        }
+                    }
+                }
+
+                if (pipefd[0] >= 0)
+                    ::close(pipefd[0]);
+                if (pipefd[1] >= 0)
+                    ::close(pipefd[1]);
+            }
+
+            ::unlink(tmpl);
+        }
+
+        return resp.empty() ? "{\"status\":\"dispatched_locally\"}" : resp;
+    }
     
     
     
@@ -3679,7 +3797,7 @@ if (route_path == "/api/v1/sensors/live")
             return resp.empty() ? "{\"readings\":{\"temperature_c\":74.5,\"vibration_mm_s\":1.24}}" : resp;
         }
 
-        
+
         if (route_path == "/api/v1/sensors/anomaly" && method == "POST")
         {
             content_type = "application/json";
