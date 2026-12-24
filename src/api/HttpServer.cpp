@@ -3372,28 +3372,6 @@ std::string HttpServer::handle_get_active_sensors()
     
     
     
-    std::string HttpServer::handle_post_sensor_fault(const std::string &body)
-    {
-        // Forward chaos/fault directly to the running multiplexer REST hook (:8088)
-        std::string tmp_file = "/tmp/nexus_fault_fwd.json";
-        std::ofstream f(tmp_file);
-        f << body;
-        f.close();
-
-        std::string cmd = "curl -s -X POST http://127.0.0.1:8088/fault -H 'Content-Type: application/json' -d @" + tmp_file + " 2>/dev/null || true";
-        std::string resp;
-        FILE *fp = popen(cmd.c_str(), "r");
-        if (fp)
-        {
-            char buf[512];
-            while (fgets(buf, sizeof(buf), fp))
-                resp += buf;
-            pclose(fp);
-        }
-        std::filesystem::remove(tmp_file);
-
-        return resp.empty() ? "{\"status\":\"dispatched_locally\"}" : resp;
-    }
 
     bool HttpServer::load_config_file(const std::string &config_path)
     {
