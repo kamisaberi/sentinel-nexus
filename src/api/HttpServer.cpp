@@ -3599,23 +3599,87 @@ std::string HttpServer::handle_get_active_sensors()
         // ---------------------------------------------------------------------
         // DYNAMIC SENSOR TELEMETRY & INTERACTIVE ANOMALY CONTROL PROXIES
         // ---------------------------------------------------------------------
-        if (route_path == "/api/v1/sensors/live")
+if (route_path == "/api/v1/sensors/live")
         {
             content_type = "application/json";
-            // Query live readings from the active vibration sensor container
+            // Shell-free query of live readings from the active vibration sensor container.
             std::string resp;
-            std::string cmd = "curl -s --max-time 1 http://10.240.0.76:8088/ 2>/dev/null || echo '{\"readings\":{\"temperature_c\":74.5,\"vibration_mm_s\":1.24}}'";
-            FILE *fp = popen(cmd.c_str(), "r");
-            if (fp)
+            int pipefd[2] = {-1, -1};
+            if (::pipe(pipefd) == 0)
             {
-                char buf[512];
-                while (fgets(buf, sizeof(buf), fp))
-                    resp += buf;
-                pclose(fp);
+                posix_spawn_file_actions_t fa;
+                if (posix_spawn_file_actions_init(&fa) == 0)
+                {
+                    (void)posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+                    if (pipefd[0] != STDOUT_FILENO)
+                        (void)posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+                    if (pipefd[1] != STDOUT_FILENO)
+                        (void)posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+                    (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+                    char cmd_name[] = "curl";
+                    char flag_s[] = "-s";
+                    char flag_max[] = "--max-time";
+                    char val_max[] = "1";
+                    char sep[] = "--";
+                    char url[] = "http://10.240.0.76:8088/";
+                    char *argv[] = {cmd_name, flag_s, flag_max, val_max, sep, url, nullptr};
+
+                    pid_t pid = -1;
+                    const int rc = posix_spawnp(&pid, "curl", &fa, nullptr, argv, environ);
+                    posix_spawn_file_actions_destroy(&fa);
+
+                    ::close(pipefd[1]);
+                    pipefd[1] = -1;
+
+                    if (rc == 0 && pid > 0)
+                    {
+                        char buf[512];
+                        constexpr size_t kMaxRespBytes = 65536;
+                        while (resp.size() < kMaxRespBytes)
+                        {
+                            const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+                            if (n > 0)
+                            {
+                                const size_t take = std::min(static_cast<size_t>(n), kMaxRespBytes - resp.size());
+                                resp.append(buf, take);
+                            }
+                            else if (n == 0)
+                            {
+                                break;
+                            }
+                            else if (errno != EINTR)
+                            {
+                                break;
+                            }
+                        }
+
+                        ::close(pipefd[0]);
+                        pipefd[0] = -1;
+
+                        int status = 0;
+                        pid_t w = -1;
+                        do
+                        {
+                            w = ::waitpid(pid, &status, 0);
+                        } while (w < 0 && errno == EINTR);
+
+                        if (w != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                        {
+                            resp.clear();
+                        }
+                    }
+                }
+
+                if (pipefd[0] >= 0)
+                    ::close(pipefd[0]);
+                if (pipefd[1] >= 0)
+                    ::close(pipefd[1]);
             }
             return resp.empty() ? "{\"readings\":{\"temperature_c\":74.5,\"vibration_mm_s\":1.24}}" : resp;
         }
 
+        
         if (route_path == "/api/v1/sensors/anomaly" && method == "POST")
         {
             content_type = "application/json";
