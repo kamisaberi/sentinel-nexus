@@ -3484,7 +3484,28 @@ std::string HttpServer::handle_get_active_sensors()
         int status_code = 200;
         std::string response_payload = route_request(method, path, body, content_type, status_code);
 
-        std::string status_text = (status_code == 200) ? "200 OK" : ((status_code == 404) ? "404 Not Found" : "500 Internal Server Error");
+        std::string content_type = "text/plain";
+        int status_code = 200;
+        std::string response_payload = route_request(method, path, body, content_type, status_code);
+
+        std::string status_text = "500 Internal Server Error";
+        switch (status_code)
+        {
+        case 200:
+            status_text = "200 OK";
+            break;
+        case 400:
+            status_text = "400 Bad Request";
+            break;
+        case 403:
+            status_text = "403 Forbidden";
+            break;
+        case 404:
+            status_text = "404 Not Found";
+            break;
+        default:
+            break;
+        }
 
         std::ostringstream resp_stream;
         resp_stream << "HTTP/1.1 " << status_text << "\r\n"
