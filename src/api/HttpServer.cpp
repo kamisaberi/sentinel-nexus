@@ -3484,9 +3484,6 @@ std::string HttpServer::handle_get_active_sensors()
         int status_code = 200;
         std::string response_payload = route_request(method, path, body, content_type, status_code);
 
-        std::string content_type = "text/plain";
-        int status_code = 200;
-        std::string response_payload = route_request(method, path, body, content_type, status_code);
 
         std::string status_text = "500 Internal Server Error";
         switch (status_code)
