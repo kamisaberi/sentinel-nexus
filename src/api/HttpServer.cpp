@@ -4587,8 +4587,7 @@ std::string HttpServer::serve_static_file(const std::string &req_path, std::stri
         return build_dynamic_extensions_json();
     }
 
-
-std::string HttpServer::handle_post_extension_deploy(const std::string &body)
+    std::string HttpServer::handle_post_extension_deploy(const std::string &body)
     {
         const auto t_start = std::chrono::steady_clock::now();
 
@@ -4658,7 +4657,9 @@ std::string HttpServer::handle_post_extension_deploy(const std::string &body)
                 else
                 {
                     std::ifstream f(p, std::ios::binary | std::ios::ate);
-                    const std::streamoff sz = f.is_open() ? f.tellg() : -1;
+                    const std::streamoff sz = f.is_open()
+                                                  ? static_cast<std::streamoff>(f.tellg())
+                                                  : std::streamoff{-1};
                     if (sz < 16)
                     {
                         status = "rejected";
@@ -4734,7 +4735,6 @@ std::string HttpServer::handle_post_extension_deploy(const std::string &body)
            << "}";
         return ss.str();
     }
-
 
     // -------------------------------------------------------------------------
     // SENTINEL-LAB REAL-TIME HANDLERS (CORRECTED MODBUS BYTE BOUNDS & ANSI STRIP)
