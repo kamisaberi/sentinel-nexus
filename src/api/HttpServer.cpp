@@ -4587,53 +4587,154 @@ std::string HttpServer::serve_static_file(const std::string &req_path, std::stri
         return build_dynamic_extensions_json();
     }
 
-    std::string HttpServer::handle_post_extension_deploy(const std::string &body)
+
+std::string HttpServer::handle_post_extension_deploy(const std::string &body)
     {
+        const auto t_start = std::chrono::steady_clock::now();
+
+        auto extract_str = [&](const std::string &key, std::string &out) -> bool
+        {
+            const std::string needle = "\"" + key + "\"";
+            const size_t kpos = body.find(needle);
+            if (kpos == std::string::npos) return false;
+            const size_t colon = body.find(':', kpos + needle.size());
+            if (colon == std::string::npos) return false;
+            const size_t start = body.find('"', colon + 1);
+            if (start == std::string::npos) return false;
+            const size_t end = body.find('"', start + 1);
+            if (end == std::string::npos) return false;
+            out = body.substr(start + 1, end - start - 1);
+            return true;
+        };
+
         std::string rule_name = "custom_package";
         std::string rule_id = "SPKG-FLEET";
+        std::string spkg_path;
+        (void)extract_str("rule_name", rule_name);
+        (void)extract_str("rule_id", rule_id);
+        const bool has_spkg = extract_str("spkg_path", spkg_path);
 
-        size_t name_pos = body.find("\"rule_name\"");
-        if (name_pos != std::string::npos)
+        const size_t node_count = fleet::NodeRegistry::instance().get_all_nodes().size();
+        const uint64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+
+        std::string status = "staged_metadata_only";
+        std::string message = "Metadata staged locally; no .spkg path supplied for binary inspection or gRPC broadcast";
+        std::string sha256_hex;
+        uint32_t spkg_version = 0;
+        uint32_t spkg_tier = 0;
+        uintmax_t file_bytes = 0;
+
+        if (has_spkg)
         {
-            size_t colon = body.find(':', name_pos);
-            size_t start = body.find('"', colon + 1);
-            size_t end = body.find('"', start + 1);
-            if (start != std::string::npos && end != std::string::npos)
+            bool path_safe = (!spkg_path.empty() && spkg_path.find('\0') == std::string::npos);
+            if (path_safe)
             {
-                rule_name = body.substr(start + 1, end - start - 1);
+                for (const auto &part : std::filesystem::path(spkg_path))
+                {
+                    if (part == "..")
+                    {
+                        path_safe = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!path_safe)
+            {
+                status = "rejected";
+                message = "Rejected unsafe spkg_path (traversal or null byte)";
+            }
+            else
+            {
+                std::error_code ec;
+                const std::filesystem::path p(spkg_path);
+                if (!std::filesystem::is_regular_file(p, ec) || ec)
+                {
+                    status = "rejected";
+                    message = "spkg_path does not exist or is not a regular file";
+                }
+                else
+                {
+                    std::ifstream f(p, std::ios::binary | std::ios::ate);
+                    const std::streamoff sz = f.is_open() ? f.tellg() : -1;
+                    if (sz < 16)
+                    {
+                        status = "rejected";
+                        message = "spkg file unreadable or too small (<16 bytes)";
+                    }
+                    else
+                    {
+                        file_bytes = static_cast<uintmax_t>(sz);
+                        f.seekg(0, std::ios::beg);
+                        std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+                        if (!f.read(reinterpret_cast<char *>(bytes.data()), sz))
+                        {
+                            status = "rejected";
+                            message = "failed reading spkg archive bytes";
+                        }
+                        else
+                        {
+                            uint64_t magic = 0;
+                            std::memcpy(&magic, bytes.data(), 8);
+                            std::memcpy(&spkg_version, bytes.data() + 8, 4);
+                            std::memcpy(&spkg_tier, bytes.data() + 12, 4);
+
+                            constexpr uint64_t kAryoSpkgMagic = 0x474B50534F595241ULL; // "ARYOSPKG"
+                            constexpr uint64_t kAryoSpl1Magic = 0x314C50534F595241ULL; // "ARYOSPL1"
+                            if (magic != kAryoSpkgMagic && magic != kAryoSpl1Magic)
+                            {
+                                status = "rejected";
+                                message = "invalid .spkg/.splugin magic header";
+                            }
+                            else
+                            {
+                                unsigned char digest[32]{};
+                                unsigned int md_len = 0;
+                                if (EVP_Digest(bytes.data(), bytes.size(), digest, &md_len, EVP_sha256(), nullptr) == 1 &&
+                                    md_len == 32)
+                                {
+                                    std::ostringstream hss;
+                                    hss << std::hex << std::setfill('0');
+                                    for (unsigned char b : digest)
+                                    {
+                                        hss << std::setw(2) << static_cast<unsigned int>(b);
+                                    }
+                                    sha256_hex = hss.str();
+                                }
+                                status = "verified_header_local_stage";
+                                message = "Header magic and SHA-256 verified locally; Ed25519 signature check and live gRPC fanout require explicit public-key staging";
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        size_t id_pos = body.find("\"rule_id\"");
-        if (id_pos != std::string::npos)
-        {
-            size_t colon = body.find(':', id_pos);
-            size_t start = body.find('"', colon + 1);
-            size_t end = body.find('"', start + 1);
-            if (start != std::string::npos && end != std::string::npos)
-            {
-                rule_id = body.substr(start + 1, end - start - 1);
-            }
-        }
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
 
-        NEXUS_LOG_INFO("[ExtensionDeploy] Staged .spkg package [" + rule_name +
-                       "] (" + rule_id + ") across connected fleet nodes (< 50ms SLA).");
-
-        uint64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
+        NEXUS_LOG_INFO("[ExtensionDeploy] status=" + status + " id=" + rule_id +
+                       " name=" + rule_name + " nodes=" + std::to_string(node_count));
 
         std::ostringstream ss;
         ss << "{\n"
-           << "  \"status\": \"success\",\n"
-           << "  \"message\": \"Package cryptographically verified and broadcast fleet-wide via gRPC\",\n"
-           << "  \"rule_id\": \"" << rule_id << "\",\n"
-           << "  \"rule_name\": \"" << rule_name << "\",\n"
-           << "  \"fanout_latency_ms\": 38.4,\n"
+           << "  \"status\": \"" << json_escape_str(status) << "\",\n"
+           << "  \"message\": \"" << json_escape_str(message) << "\",\n"
+           << "  \"rule_id\": \"" << json_escape_str(rule_id) << "\",\n"
+           << "  \"rule_name\": \"" << json_escape_str(rule_name) << "\",\n"
+           << "  \"spkg_version\": " << spkg_version << ",\n"
+           << "  \"spkg_tier\": " << spkg_tier << ",\n"
+           << "  \"file_bytes\": " << file_bytes << ",\n"
+           << "  \"sha256\": \"" << json_escape_str(sha256_hex) << "\",\n"
+           << "  \"connected_nodes\": " << node_count << ",\n"
+           << "  \"measured_elapsed_ms\": " << std::fixed << std::setprecision(3) << elapsed_ms << ",\n"
            << "  \"applied_timestamp_ns\": " << now_ns << "\n"
            << "}";
         return ss.str();
     }
+
 
     // -------------------------------------------------------------------------
     // SENTINEL-LAB REAL-TIME HANDLERS (CORRECTED MODBUS BYTE BOUNDS & ANSI STRIP)
