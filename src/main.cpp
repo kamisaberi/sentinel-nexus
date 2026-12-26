@@ -97,7 +97,6 @@ int main(int argc, char **argv)
         .push_telemetry = true,
         .pull_global_threats = true};
     sentinel::nexus::cloud::SaaSConnector::instance().start(saas_cfg);
-    sentinel::nexus::cloud::SaaSConnector::instance().start(saas_cfg);
 
     // Inside main():
     sentinel::nexus::cloud::CloudDatasetUploader::instance().initialize(
